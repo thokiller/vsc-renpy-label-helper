@@ -1,8 +1,8 @@
 {
   "name": "vscode-renpy-label-tool",
   "displayName": "Ren'Py Label Tool",
-  "description": "Validates Ren'Py jump/call targets and lists every label or screen reference that does not exist.",
-  "version": "0.1.0",
+  "description": "Validates Ren'Py label, screen and dialogue speaker references.",
+  "version": "0.3.0",
   "publisher": "local",
   "license": "GPL-2.0-only",
   "private": true,
@@ -21,7 +21,8 @@
     "Other"
   ],
   "scripts": {
-    "package": "vsce package"
+    "package": "vsce package",
+    "test": "node --test"
   },
   "activationEvents": [
     "workspaceContains:**/*.rpy",
@@ -102,6 +103,16 @@
           "default": true,
           "description": "Report call screen, show screen, hide screen and use statements whose screen does not exist."
         },
+        "renpyLabelTool.checkSpeakers": {
+          "type": "boolean",
+          "default": true,
+          "description": "Report unrecognized dialogue speaker variables in scanned Ren'Py files."
+        },
+        "renpyLabelTool.checkObjectMethods": {
+          "type": "boolean",
+          "default": true,
+          "description": "Check object-name typos and missing methods on instances of project-defined classes, including inherited methods."
+        },
         "renpyLabelTool.checkExpressionStrings": {
           "type": "boolean",
           "default": true,
@@ -154,6 +165,22 @@
             "type": "string"
           },
           "description": "Screen names that are never reported as missing, for example engine-provided screens."
+        },
+        "renpyLabelTool.ignoredSpeakers": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "description": "Speaker variable names that are never reported as missing, for example names defined dynamically or outside the scan roots."
+        },
+        "renpyLabelTool.ignoredObjects": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "description": "Object receiver names excluded from object-name and method validation."
         }
       }
     }

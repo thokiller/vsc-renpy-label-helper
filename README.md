@@ -1,6 +1,6 @@
 # Ren'Py Label Tool
 
-A VS Code extension that keeps `jump`, `call`, screen and python-function references in a Ren'Py project honest: it tells you when a target does not exist, and lets you navigate between definitions and their usages.
+A VS Code extension that validates `jump`, `call`, screen and dialogue speaker references in a Ren'Py project, and lets you navigate between definitions and their usages.
 
 ## Feature overview
 
@@ -13,6 +13,8 @@ A VS Code extension that keeps `jump`, `call`, screen and python-function refere
 | 5 | [Go to definition across files](#5-go-to-definition-across-files) | `Ctrl` + click on a target |
 | 6 | [Find usages from a definition](#6-find-usages-from-a-definition) | `Ctrl` + click on the definition name |
 | 7 | [Python function navigation](#7-python-function-navigation) | `Ctrl` + click on a call or on `def name` |
+| 8 | [Dialogue speaker validation](#8-dialogue-speaker-validation) | Warnings and suggestions on unrecognized speakers |
+| 9 | [Object and method validation](#9-object-and-method-validation) | Warnings, quick fixes and `.` completion on object calls |
 
 ---
 
@@ -49,7 +51,7 @@ The status bar button at the bottom left shows the live count:
 - `$(check) Ren'Py Labels` — everything resolves.
 - `$(warning) Ren'Py Labels: N` — N unresolved targets.
 
-Clicking it rescans the project and opens a searchable list of every unresolved `jump`/`call`/screen target, showing the name, the statement kind, and the file and line. Selecting an entry opens it. The same findings appear in the Problems panel.
+Clicking it rescans the project and opens a searchable list of unresolved `jump`/`call`/screen targets and speakers, showing the name, the statement kind, and the file and line. Selecting an entry opens it. The same findings appear in the Problems panel.
 
 ### 4. Label insert tool with cross-partial search
 
@@ -81,7 +83,27 @@ Resolution is case sensitive, so a mis-cased target does not navigate; it is fla
 - From a call such as `get_item_purchase_label(item, 1)` or `store.get_item_purchase_label(...)`, `Ctrl` + click jumps to the `def`.
 - From `def get_item_purchase_label(...)`, `Ctrl` + click lists all call sites.
 
-Dotted access resolves on the last segment, so `self.method(...)` finds `def method(...)`. Names with no `def` in the project (engine and standard library functions) simply do not resolve, and function references never produce warnings.
+Dotted access resolves on the last segment, so `self.method(...)` finds `def method(...)`. Names with no `def` in the project (engine and standard library functions) simply do not resolve. Standalone function calls do not produce warnings; object method validation is described below.
+
+### 8. Dialogue speaker validation
+
+The extension checks simple dialogue statements such as `stranger "Hello"` against variables declared in scanned files. An unknown speaker is underlined and shown in Problems; hovering displays a suggestion when there is a close match. The light bulb can replace the speaker with that suggestion.
+
+Matching is case sensitive. The check recognizes `define` and `default` declarations and simple assignments, including assignments in Python files. It checks only a simple variable immediately followed by a quoted string; dynamic expressions and dialogue with character attributes are not checked. Python and screen blocks are excluded. Variables created dynamically or outside the scan roots may be reported; add their names to `renpyLabelTool.ignoredSpeakers` or disable `renpyLabelTool.checkSpeakers` if needed.
+
+### 9. Object and method validation
+
+Simple constructor assignments such as `default Sylvi = sylviChar("Sylvi")` associate a variable with a project-defined class. Calls such as `Sylvi.heal(20)` are checked against that class and its parents, including multiple inheritance across scanned files.
+
+- `sylvi.heal(20)` warns and suggests `Sylvi` when no variable named `sylvi` is declared.
+- `Sylvi.hurt(20)` warns if `hurt` is absent from the class and all its parents.
+- `Sylvi.hela(20)` can suggest `heal`; the quick fix changes only the incorrect name.
+
+Warnings appear in the editor, hover, Problems and missing-target overview. This is a conservative static check, not a Python type checker: unknown receivers are reported only when a close object-name match exists. Unknown parent classes, dynamic attribute lookup, ambiguous/reassigned types, local receivers, factory results, chained calls and named stores are not fully validated. Existing attributes are accepted without checking whether they are callable. Class headers and constructor assignments must be on one line.
+
+Use `renpyLabelTool.ignoredObjects` for receivers with dynamically added methods, or disable `renpyLabelTool.checkObjectMethods`.
+
+Typing `.` after an object such as `Sylvi.` suggests methods and attributes from its class and parent classes. You can also use `Ctrl` + `Space`, and the list narrows as you type. Methods are listed first and show their signature; inherited members show their source class. Private members appear after typing `_`.
 
 ---
 
@@ -94,7 +116,7 @@ Dotted access resolves on the last segment, so `self.method(...)` finds `def met
 
 ## Parsing details
 
-**Comments, dialogue and docstrings are ignored.** `#` comments are stripped, single-line string contents are masked, and multi-line `"""` / `'''` docstrings are tracked across lines. A keyword only counts when it starts a statement (line start, or after the `:` of an inline block), so neither `Get the label to call for purchasing an item.` in a docstring nor `"I will call you later"` in dialogue is treated as a `call`.
+**Comments, dialogue and docstrings are ignored when scanning for targets and function calls.** `#` comments are stripped, single-line string contents are masked, and multi-line `"""` / `'''` docstrings are tracked across lines. A keyword only counts when it starts a statement (line start, or after the `:` of an inline block), so neither `Get the label to call for purchasing an item.` in a docstring nor `"I will call you later"` in dialogue is treated as a `call`.
 
 **All `call` clause forms resolve to the same target.**
 
@@ -133,10 +155,14 @@ Both overview and insert commands are also available as status bar buttons and i
 | `renpyLabelTool.excludeGlobs` | `["**/renpy/**", "**/node_modules/**", "**/python-packages/**", "**/cache/**", "**/saves/**"]` | Patterns excluded from the scan. |
 | `renpyLabelTool.checkLabels` | `true` | Report missing label targets. |
 | `renpyLabelTool.checkScreens` | `true` | Report missing screen targets. |
+| `renpyLabelTool.checkSpeakers` | `true` | Report unrecognized dialogue speaker variables. |
+| `renpyLabelTool.checkObjectMethods` | `true` | Check object-name typos and missing inherited methods. |
 | `renpyLabelTool.checkExpressionStrings` | `true` | Validate string literal targets. |
 | `renpyLabelTool.reportDynamicTargets` | `false` | Report runtime-computed targets. |
 | `renpyLabelTool.ignoredLabels` | engine entry points | Labels never reported as missing. |
 | `renpyLabelTool.ignoredScreens` | engine screens | Screens never reported as missing. |
+| `renpyLabelTool.ignoredSpeakers` | `[]` | Speaker variables never reported as missing. |
+| `renpyLabelTool.ignoredObjects` | `[]` | Receivers excluded from object and method checks. |
 
 ## Building
 

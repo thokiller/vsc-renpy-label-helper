@@ -11,10 +11,27 @@ const LABEL_DEFINITION_PATTERN = /^(\s*(?:label|menu)\s+)(\.?[A-Za-z_][A-Za-z0-9
 const SCREEN_DEFINITION_PATTERN = /^(\s*screen\s+)([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^)]*\))?\s*:/;
 const FUNCTION_DEFINITION_PATTERN = /^(\s*def\s+)([A-Za-z_][A-Za-z0-9_]*)\s*\(/;
 const FUNCTION_CALL_PATTERN = /([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+const CLASS_DEFINITION_PATTERN = /^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*\(([^)]*)\))?\s*:/;
+const OBJECT_CALL_PATTERN = /(?<![A-Za-z0-9_.])([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
 const FROM_CLAUSE_PATTERN = /\bfrom\s+([A-Za-z_][A-Za-z0-9_]*)/;
 const JUMP_CALL_PATTERN = /(?:^|[:\s])(jump|call)(?=\s)/g;
 const SHOW_HIDE_SCREEN_PATTERN = /(?:^|[:\s])(show|hide)\s+screen(?=\s)/g;
 const USE_SCREEN_PATTERN = /^\s*use(?=\s)/;
+const VARIABLE_DEFINITION_PATTERN = /^\s*(?:(?:define|default)\s+(?:store\.)?|\$\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)/;
+const SPEAKER_PATTERN = /^(\s*)([A-Za-z_][A-Za-z0-9_]*)[ \t]+(["'])/;
+const NON_DIALOGUE_BLOCK_PATTERN = /^\s*(?:(?:init(?:\s+[-+]?\d+)?\s+)?python(?:\s+(?:early|hide|in\s+\w+))*|translate\s+\S+\s+(?:python|strings)|screen\s+\w+\b[^:]*|(?:transform|style|layeredimage|image|testcase|test)\s+[^:]+)\s*:/;
+const NON_SPEAKER_STATEMENTS = new Set([
+  'add', 'audio', 'call', 'camera', 'centered', 'define', 'default', 'extend', 'hide',
+  'image', 'jump', 'label', 'menu', 'new', 'old', 'pause', 'play', 'queue', 'return', 'say', 'scene',
+  'show', 'stop', 'text', 'translate', 'use', 'voice', 'vcentered', 'window', 'with'
+]);
+const BUILTIN_SPEAKERS = new Set(['narrator', 'adv', 'nvl']);
+const OBJECT_MEMBERS = new Map([
+  '__class__', '__delattr__', '__dir__', '__eq__', '__format__', '__ge__', '__getattribute__',
+  '__getstate__', '__gt__', '__hash__', '__init__', '__init_subclass__', '__le__', '__lt__',
+  '__ne__', '__new__', '__reduce__', '__reduce_ex__', '__repr__', '__setattr__',
+  '__sizeof__', '__str__', '__subclasshook__'
+].map((name) => [name, { kind: 'method', owner: 'object', builtin: true }]));
 
 const PYTHON_KEYWORDS = new Set([
   'and', 'assert', 'class', 'def', 'del', 'elif', 'else', 'except', 'exec', 'for', 'from',
@@ -60,7 +77,7 @@ function activate(context) {
   const statusButton = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
   statusButton.command = `${CONFIG_SECTION}.showMissingOverview`;
   statusButton.text = "$(list-selection) Ren'Py Labels";
-  statusButton.tooltip = 'Show every jump/call target that does not resolve to a label or screen';
+  statusButton.tooltip = 'Show unresolved targets, speakers and object methods';
   statusButton.show();
 
   const insertButton = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 99);
@@ -107,6 +124,11 @@ function activate(context) {
       },
       { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] }
     ),
+    vscode.languages.registerCompletionItemProvider(DOCUMENT_SELECTORS, {
+      async provideCompletionItems(document, position) {
+        return provideObjectCompletions(state, document, position);
+      }
+    }, '.'),
     vscode.commands.registerCommand(`${CONFIG_SECTION}.showMissingOverview`, async () => {
       await showMissingOverview(state, diagnostics, statusButton);
     }),
@@ -170,10 +192,14 @@ function getConfig() {
     excludeGlobs: config.get('excludeGlobs', []),
     checkLabels: config.get('checkLabels', true),
     checkScreens: config.get('checkScreens', true),
+    checkSpeakers: config.get('checkSpeakers', true),
+    checkObjectMethods: config.get('checkObjectMethods', true),
     checkExpressionStrings: config.get('checkExpressionStrings', true),
     reportDynamicTargets: config.get('reportDynamicTargets', false),
     ignoredLabels: new Set(config.get('ignoredLabels', [])),
-    ignoredScreens: new Set(config.get('ignoredScreens', []))
+    ignoredScreens: new Set(config.get('ignoredScreens', [])),
+    ignoredSpeakers: new Set(config.get('ignoredSpeakers', [])),
+    ignoredObjects: new Set(config.get('ignoredObjects', []))
   };
 }
 
@@ -240,6 +266,29 @@ function collectProblems(index) {
     if (reference.kind === 'screen' && !config.checkScreens) {
       continue;
     }
+    if (reference.kind === 'speaker') {
+      if (!config.checkSpeakers || config.ignoredSpeakers.has(reference.name)
+          || BUILTIN_SPEAKERS.has(reference.name) || index.speakers.has(reference.name)) {
+        continue;
+      }
+
+      const suggestion = findNameSuggestion(index.speakers, reference.name);
+      let message = `Speaker "${reference.name}" is not defined in the scanned files.`;
+      if (suggestion) {
+        message += ` Did you mean "${suggestion}"?`;
+      }
+      problems.push({
+        uri: reference.uri,
+        range: reference.range,
+        message,
+        code: 'missing-speaker',
+        name: reference.name,
+        kind: reference.kind,
+        statement: reference.statement,
+        suggestion
+      });
+      continue;
+    }
 
     if (reference.dynamic) {
       if (config.reportDynamicTargets) {
@@ -289,6 +338,8 @@ function collectProblems(index) {
     });
   }
 
+  problems.push(...collectObjectProblems(index));
+
   problems.sort((a, b) => {
     const pathCompare = a.uri.fsPath.localeCompare(b.uri.fsPath);
     if (pathCompare !== 0) {
@@ -308,6 +359,174 @@ function findCaseInsensitiveMatch(definitions, name) {
     }
   }
   return null;
+}
+
+function findNameSuggestion(definitions, name) {
+  const caseMatches = [...definitions.keys()].filter((candidate) => candidate.toLowerCase() === name.toLowerCase());
+  if (caseMatches.length > 0) {
+    return caseMatches.length === 1 ? caseMatches[0] : null;
+  }
+
+  const lowerName = name.toLowerCase();
+  const limit = name.length >= 7 ? 2 : name.length >= 4 ? 1 : 0;
+  let bestDistance = limit + 1;
+  let best = null;
+  for (const candidate of definitions.keys()) {
+    const lowerCandidate = candidate.toLowerCase();
+    if (Math.abs(lowerName.length - lowerCandidate.length) > limit) {
+      continue;
+    }
+    const distance = spellingDistance(lowerName, lowerCandidate);
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      best = candidate;
+    } else if (distance === bestDistance) {
+      best = null;
+    }
+  }
+  return best;
+}
+
+function classMembers(index, name, visiting = new Set()) {
+  if (name === 'object') {
+    return { names: new Map(OBJECT_MEMBERS), complete: true };
+  }
+  const definition = index.classes.get(name);
+  if (!definition || visiting.has(name)) {
+    return { names: new Map(), complete: false };
+  }
+  const next = new Set(visiting).add(name);
+  const names = new Map(definition.members);
+  let complete = !definition.dynamic;
+  for (const base of definition.bases) {
+    const inherited = classMembers(index, base, next);
+    complete = complete && inherited.complete;
+    for (const [member, location] of inherited.names) {
+      if (!names.has(member)) {
+        names.set(member, location);
+      }
+    }
+  }
+  for (const [member, details] of OBJECT_MEMBERS) {
+    if (!names.has(member)) {
+      names.set(member, details);
+    }
+  }
+  return { names, complete };
+}
+
+async function provideObjectCompletions(state, document, position) {
+  const lines = document.getText().split(/\r?\n/);
+  let openDelimiter = null;
+  for (let line = 0; line < position.line; line += 1) {
+    openDelimiter = analyzeLine(lines[line] || '', openDelimiter).openDelimiter;
+  }
+  const prefix = (lines[position.line] || '').slice(0, position.character);
+  const analyzed = analyzeLine(prefix, openDelimiter);
+  if (analyzed.openDelimiter || analyzed.masked.length !== prefix.length) {
+    return [];
+  }
+  const access = /(?<![A-Za-z0-9_.])([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)?$/.exec(analyzed.masked);
+  if (!access) {
+    return [];
+  }
+
+  const index = await getIndex(state);
+  const type = index.objects.get(access[1]);
+  if (!type || !index.classes.has(type)) {
+    return [];
+  }
+  const typed = access[2] || '';
+  const range = new vscode.Range(position.line, position.character - typed.length, position.line, position.character);
+  return [...classMembers(index, type).names]
+    .filter(([name, details]) => !details.builtin && (!name.startsWith('_') || typed.startsWith('_')))
+    .map(([name, details]) => {
+      const method = details.kind === 'method';
+      const item = new vscode.CompletionItem(
+        name,
+        method ? vscode.CompletionItemKind.Method : vscode.CompletionItemKind.Field
+      );
+      item.range = range;
+      item.sortText = `${method ? '0' : '1'}_${name.toLowerCase()}`;
+      item.detail = method ? `${details.owner}.${name}(${details.parameters})` : `${details.owner}.${name}`;
+      if (details.owner !== type) {
+        item.documentation = `Inherited from ${details.owner}`;
+      }
+      return item;
+    });
+}
+
+function collectObjectProblems(index, calls = index.objectCalls) {
+  if (!index.config.checkObjectMethods) {
+    return [];
+  }
+  const problems = [];
+  const objects = new Map([...index.objects].filter(([, type]) => index.classes.has(type)));
+  for (const call of calls) {
+    if (index.config.ignoredObjects.has(call.receiver) || call.locals.has(call.receiver)
+        || call.receiver === 'self' || call.receiver === 'cls') {
+      continue;
+    }
+    let name;
+    let suggestion;
+    let code;
+    let start;
+    let message;
+    if (!objects.has(call.receiver)) {
+      if (index.bindings.has(call.receiver)) {
+        continue;
+      }
+      suggestion = findNameSuggestion(objects, call.receiver);
+      if (!suggestion) {
+        continue;
+      }
+      name = call.receiver;
+      start = call.receiverStart;
+      code = 'missing-object';
+      message = `Object "${name}" is not defined in the scanned files. Did you mean "${suggestion}"?`;
+    } else {
+      const type = objects.get(call.receiver);
+      const members = classMembers(index, type);
+      if (members.names.has(call.name) || !members.complete) {
+        continue;
+      }
+      name = call.name;
+      start = call.start;
+      suggestion = findNameSuggestion(members.names, name);
+      code = 'missing-method';
+      message = `Method "${name}" does not exist on class "${type}" or its parent classes.`;
+      if (suggestion) {
+        message += ` Did you mean "${suggestion}"?`;
+      }
+    }
+    problems.push({
+      uri: call.uri,
+      range: new vscode.Range(call.line, start, call.line, start + name.length),
+      name,
+      suggestion,
+      code,
+      kind: 'function',
+      statement: `${call.receiver}.${call.name}()`,
+      message
+    });
+  }
+  return problems;
+}
+
+function spellingDistance(a, b) {
+  const rows = [Array.from({ length: b.length + 1 }, (_, index) => index)];
+  for (let i = 1; i <= a.length; i += 1) {
+    const row = [i];
+    for (let j = 1; j <= b.length; j += 1) {
+      row[j] = Math.min(row[j - 1] + 1, rows[i - 1][j] + 1,
+        rows[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        row[j] = Math.min(row[j], rows[i - 2][j - 2] + 1);
+      }
+    }
+    rows.push(row);
+  }
+  return rows[a.length][b.length];
 }
 
 async function getIndex(state) {
@@ -338,6 +557,11 @@ async function buildIndex() {
     labels: new Map(),
     screens: new Map(),
     functions: new Map(),
+    speakers: new Map(),
+    classes: new Map(),
+    objects: new Map(),
+    bindings: new Set(),
+    objectCalls: [],
     references: [],
     fileCount: 0
   };
@@ -360,7 +584,7 @@ async function buildIndex() {
     }
 
     index.fileCount += 1;
-    const parsed = parseScript(text);
+    const parsed = parseScript(text, !uri.fsPath.endsWith('.py'));
 
     for (const definition of parsed.labels) {
       if (!index.labels.has(definition.name)) {
@@ -381,6 +605,27 @@ async function buildIndex() {
           end: definition.end
         });
       }
+    }
+    for (const definition of parsed.speakers) {
+      if (!index.speakers.has(definition.name)) {
+        index.speakers.set(definition.name, { uri, line: definition.line });
+      }
+    }
+    for (const definition of parsed.classes) {
+      index.classes.set(definition.name, definition);
+    }
+    for (const [name, type] of parsed.objects) {
+      if (!index.objects.has(name)) {
+        index.objects.set(name, type);
+      } else if (index.objects.get(name) !== type) {
+        index.objects.set(name, null);
+      }
+    }
+    for (const name of parsed.bindings) {
+      index.bindings.add(name);
+    }
+    for (const call of parsed.objectCalls) {
+      index.objectCalls.push({ ...call, uri });
     }
     for (const reference of parsed.references) {
       index.references.push({
@@ -537,22 +782,41 @@ function analyzeLine(rawLine, openDelimiter) {
   };
 }
 
-function parseScript(text) {
+function parseScript(text, checkDialogue = true) {
   const lines = text.split(/\r?\n/);
   const labels = [];
   const screens = [];
   const functions = [];
+  const speakers = [];
   const references = [];
   let currentGlobalLabel = null;
   let openDelimiter = null;
+  let excludedBlockIndent = null;
 
   for (let lineNumber = 0; lineNumber < lines.length; lineNumber += 1) {
     const analyzed = analyzeLine(lines[lineNumber], openDelimiter);
     const { masked, strings } = analyzed;
     openDelimiter = analyzed.openDelimiter;
 
-    if (!masked.trim()) {
+    if (!masked.replace(/\u0000/g, '').trim()) {
       continue;
+    }
+
+    const variableMatch = VARIABLE_DEFINITION_PATTERN.exec(masked);
+    if (variableMatch) {
+      speakers.push({ name: variableMatch[1], line: lineNumber });
+    }
+
+    const indent = /^\s*/.exec(masked)[0].length;
+    if (excludedBlockIndent !== null && indent <= excludedBlockIndent) {
+      excludedBlockIndent = null;
+    }
+    if (checkDialogue && excludedBlockIndent === null) {
+      if (NON_DIALOGUE_BLOCK_PATTERN.test(masked)) {
+        excludedBlockIndent = indent;
+      } else {
+        collectSpeakerReference(masked, strings, lineNumber, references);
+      }
     }
 
     const labelMatch = LABEL_DEFINITION_PATTERN.exec(masked);
@@ -610,7 +874,181 @@ function parseScript(text) {
     }
   }
 
-  return { labels, screens, functions, references };
+  return { labels, screens, functions, speakers, references, ...parseObjectCode(text) };
+}
+
+function parseObjectCode(text) {
+  const classes = [];
+  const objects = new Map();
+  const bindings = new Set();
+  const objectCalls = [];
+  const blocks = [];
+  let openDelimiter = null;
+  for (const [line, raw] of text.split(/\r?\n/).entries()) {
+    const analyzed = analyzeLine(raw, openDelimiter);
+    openDelimiter = analyzed.openDelimiter;
+    const masked = analyzed.masked;
+    if (!masked.replace(/\u0000/g, '').trim()) {
+      continue;
+    }
+    const indent = /^\s*/.exec(masked)[0].replace(/\t/g, '        ').length;
+    const pendingFunction = blocks[blocks.length - 1];
+    if (pendingFunction && pendingFunction.kind === 'function' && !pendingFunction.headerClosed) {
+      if (/\)\s*(?:->[^:]+)?\s*:/.test(masked)) {
+        pendingFunction.headerClosed = true;
+      }
+      continue;
+    }
+    while (blocks.length && indent <= blocks[blocks.length - 1].indent) {
+      blocks.pop();
+    }
+    const localBlocks = blocks.filter((block) => block.kind === 'function');
+    const classBlock = blocks.findLast((block) => block.kind === 'class');
+    const namedStore = blocks.some((block) => block.kind === 'store');
+    const classMatch = CLASS_DEFINITION_PATTERN.exec(masked);
+    const functionMatch = /^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)/.exec(masked);
+    const variableMatch = VARIABLE_DEFINITION_PATTERN.exec(masked);
+    const targetBindings = localBlocks.length ? localBlocks[localBlocks.length - 1].locals : bindings;
+    if (classMatch) {
+      targetBindings.add(classMatch[1]);
+      const definition = {
+        name: classMatch[1],
+        bases: (classMatch[2] || '').split(',').map((base) => base.trim()).filter(Boolean),
+        members: new Map(),
+        dynamic: false
+      };
+      if (!namedStore && !localBlocks.length && !classBlock) {
+        classes.push(definition);
+      }
+      blocks.push({ kind: 'class', indent, definition });
+      continue;
+    }
+    if (functionMatch) {
+      targetBindings.add(functionMatch[1]);
+      if (classBlock && !localBlocks.length) {
+        const parameters = functionMatch[2].split(')')[0].split(',').map((parameter) => parameter.trim())
+          .filter(Boolean);
+        if (/^(?:self|cls)\b/.test(parameters[0] || '')) {
+          parameters.shift();
+        }
+        classBlock.definition.members.set(functionMatch[1], {
+          kind: 'method', line, owner: classBlock.definition.name, parameters: parameters.join(', ')
+        });
+        if (['__getattr__', '__getattribute__'].includes(functionMatch[1])) {
+          classBlock.definition.dynamic = true;
+        }
+      }
+      const locals = new Set();
+      for (const parameter of functionMatch[2].split(',')) {
+        const match = /^\s*\*{0,2}([A-Za-z_][A-Za-z0-9_]*)/.exec(parameter);
+        if (match) {
+          locals.add(match[1]);
+        }
+      }
+      const headerClosed = functionMatch[2].includes(')');
+      blocks.push({ kind: 'function', indent, locals, headerClosed, unknownParameters: !headerClosed });
+      continue;
+    }
+    if (/^\s*(?:init(?:\s+[-+]?\d+)?\s+)?python\b.*\bin\s+\w+\s*:/.test(masked)) {
+      blocks.push({ kind: 'store', indent });
+      continue;
+    }
+    if (variableMatch) {
+      const name = variableMatch[1];
+      targetBindings.add(name);
+      if (classBlock && !localBlocks.length) {
+        classBlock.definition.members.set(name, { kind: 'attribute', line, owner: classBlock.definition.name });
+      } else if (!localBlocks.length && !namedStore) {
+        const type = constructorType(masked.slice(variableMatch[0].length));
+        objects.set(name, objects.has(name) && objects.get(name) !== type ? null : type);
+      }
+    }
+    const instanceAttribute = /^\s*(?:self|cls)\.([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)/.exec(masked);
+    if (instanceAttribute && classBlock) {
+      classBlock.definition.members.set(instanceAttribute[1], {
+        kind: 'attribute', line, owner: classBlock.definition.name
+      });
+    }
+    const importMatch = /^\s*(?:from\s+[\w.]+\s+)?import\s+(.+)/.exec(masked);
+    if (importMatch) {
+      for (const item of importMatch[1].split(',')) {
+        const match = /^\s*([\w.]+)(?:\s+as\s+(\w+))?/.exec(item);
+        if (match) {
+          targetBindings.add(match[2] || match[1].split('.')[0]);
+        }
+      }
+    }
+    const loopMatch = /^\s*for\s+(\w+)\s+in\b/.exec(masked);
+    if (loopMatch) {
+      targetBindings.add(loopMatch[1]);
+    }
+    if (namedStore || localBlocks.some((block) => block.unknownParameters)) {
+      continue;
+    }
+    OBJECT_CALL_PATTERN.lastIndex = 0;
+    let match;
+    while ((match = OBJECT_CALL_PATTERN.exec(masked))) {
+      objectCalls.push({
+        receiver: match[1],
+        receiverStart: match.index,
+        name: match[2],
+        start: match.index + match[0].lastIndexOf(match[2]),
+        line,
+        localScopes: localBlocks.map((block) => block.locals)
+      });
+    }
+  }
+  for (const call of objectCalls) {
+    call.locals = new Set(call.localScopes.flatMap((scope) => [...scope]));
+    delete call.localScopes;
+  }
+  return { classes, objects, bindings, objectCalls };
+}
+
+function constructorType(expression) {
+  const match = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(expression);
+  if (!match) {
+    return null;
+  }
+  let depth = 1;
+  for (let cursor = match[0].length; cursor < expression.length; cursor += 1) {
+    if (expression[cursor] === '(') {
+      depth += 1;
+    } else if (expression[cursor] === ')') {
+      depth -= 1;
+      if (depth === 0) {
+        return expression.slice(cursor + 1).trim() === '' ? match[1] : null;
+      }
+    }
+  }
+  return null;
+}
+
+function collectSpeakerReference(masked, strings, lineNumber, references) {
+  const match = SPEAKER_PATTERN.exec(masked);
+  if (!match || NON_SPEAKER_STATEMENTS.has(match[2]) || PYTHON_KEYWORDS.has(match[2])) {
+    return;
+  }
+  const literal = strings.find((entry) => entry.quoteStart === match[0].length - 1);
+  if (!literal || !literal.terminated) {
+    return;
+  }
+  const remainder = masked.slice(literal.contentEnd + 1).trim();
+  if (remainder && !/^(?:with|nointeract|id)\b/.test(remainder)) {
+    return;
+  }
+  const start = match[1].length;
+  references.push({
+    kind: 'speaker',
+    statement: 'dialogue',
+    name: match[2],
+    raw: match[2],
+    line: lineNumber,
+    start,
+    end: start + match[2].length,
+    fromExpression: false,
+    dynamic: false
+  });
 }
 
 function collectFunctionCalls(masked, lineNumber, references) {
@@ -873,6 +1311,9 @@ function definitionsFor(index, kind) {
   if (kind === 'screen') {
     return index.screens;
   }
+  if (kind === 'speaker') {
+    return index.speakers;
+  }
   return index.functions;
 }
 
@@ -881,7 +1322,7 @@ function findUsages(index, kind, name) {
 }
 
 async function resolveDefinition(state, document, position) {
-  const parsed = parseScript(document.getText());
+  const parsed = parseScript(document.getText(), !document.fileName.endsWith('.py'));
   const index = await getIndex(state);
 
   // On a definition, list the usages instead so they open in a peek popup.
@@ -908,7 +1349,7 @@ async function resolveDefinition(state, document, position) {
 }
 
 async function resolveReferences(state, document, position, includeDeclaration) {
-  const parsed = parseScript(document.getText());
+  const parsed = parseScript(document.getText(), !document.fileName.endsWith('.py'));
   const index = await getIndex(state);
   const symbol = findDefinitionAt(parsed, position) || findReferenceAt(parsed, position);
   if (!symbol) {
@@ -931,24 +1372,46 @@ async function resolveReferences(state, document, position, includeDeclaration) 
 async function provideCasingFixes(state, document, actionContext) {
   const candidates = actionContext.diagnostics.filter(
     (diagnostic) => diagnostic.source === DIAGNOSTIC_SOURCE
-      && (diagnostic.code === 'missing-label' || diagnostic.code === 'missing-screen')
+      && (diagnostic.code === 'missing-label' || diagnostic.code === 'missing-screen'
+        || diagnostic.code === 'missing-speaker' || diagnostic.code === 'missing-object'
+        || diagnostic.code === 'missing-method')
   );
   if (candidates.length === 0) {
     return [];
   }
 
   const index = await getIndex(state);
-  const parsed = parseScript(document.getText());
+  const parsed = parseScript(document.getText(), !document.fileName.endsWith('.py'));
   const actions = [];
+  const objectProblems = collectObjectProblems(index, parsed.objectCalls.map((call) => ({
+    ...call, uri: document.uri
+  })));
 
   for (const diagnostic of candidates) {
+    if (diagnostic.code === 'missing-object' || diagnostic.code === 'missing-method') {
+      const problem = objectProblems.find((item) => item.code === diagnostic.code
+        && item.range.start.line === diagnostic.range.start.line
+        && item.range.start.character === diagnostic.range.start.character);
+      if (problem && problem.suggestion) {
+        const title = diagnostic.code === 'missing-object' ? 'Fix object' : 'Fix method';
+        const action = new vscode.CodeAction(`${title}: use "${problem.suggestion}"`, vscode.CodeActionKind.QuickFix);
+        action.edit = new vscode.WorkspaceEdit();
+        action.edit.replace(document.uri, problem.range, problem.suggestion);
+        action.diagnostics = [diagnostic];
+        action.isPreferred = true;
+        actions.push(action);
+      }
+      continue;
+    }
     const reference = findReferenceAt(parsed, diagnostic.range.start);
     if (!reference) {
       continue;
     }
 
-    const definitions = reference.kind === 'label' ? index.labels : index.screens;
-    const suggestion = findCaseInsensitiveMatch(definitions, reference.name);
+    const definitions = definitionsFor(index, reference.kind);
+    const suggestion = reference.kind === 'speaker'
+      ? findNameSuggestion(definitions, reference.name)
+      : findCaseInsensitiveMatch(definitions, reference.name);
     if (!suggestion) {
       continue;
     }
@@ -956,7 +1419,8 @@ async function provideCasingFixes(state, document, actionContext) {
     const written = document.getText(diagnostic.range);
     const replacement = written.startsWith('.') ? `.${suggestion.split('.').pop()}` : suggestion;
 
-    const action = new vscode.CodeAction(`Fix casing: use "${replacement}"`, vscode.CodeActionKind.QuickFix);
+    const title = reference.kind === 'speaker' ? 'Fix speaker' : 'Fix casing';
+    const action = new vscode.CodeAction(`${title}: use "${replacement}"`, vscode.CodeActionKind.QuickFix);
     action.edit = new vscode.WorkspaceEdit();
     action.edit.replace(document.uri, diagnostic.range, replacement);
     action.diagnostics = [diagnostic];
@@ -1068,7 +1532,7 @@ async function showMissingOverview(state, diagnostics, statusButton) {
 
   if (problems.length === 0) {
     vscode.window.showInformationMessage(
-      `No unresolved jump/call targets found in ${index.fileCount} script file(s).`
+      `No unresolved references found in ${index.fileCount} script file(s).`
     );
     return;
   }
@@ -1081,7 +1545,7 @@ async function showMissingOverview(state, diagnostics, statusButton) {
   }));
 
   const picked = await vscode.window.showQuickPick(items, {
-    title: `Unresolved Ren'Py jump/call targets (${problems.length})`,
+    title: `Unresolved Ren'Py references (${problems.length})`,
     placeHolder: 'Select an entry to open it',
     matchOnDescription: true,
     matchOnDetail: true
