@@ -2,7 +2,7 @@
   "name": "vscode-renpy-label-tool",
   "displayName": "Ren'Py Label Tool",
   "description": "Validates Ren'Py label, screen and dialogue speaker references.",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "publisher": "local",
   "license": "GPL-2.0-only",
   "private": true,

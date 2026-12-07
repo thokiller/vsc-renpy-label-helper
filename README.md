@@ -101,6 +101,8 @@ Simple constructor assignments such as `default Sylvi = sylviChar("Sylvi")` asso
 
 Warnings appear in the editor, hover, Problems and missing-target overview. This is a conservative static check, not a Python type checker: unknown receivers are reported only when a close object-name match exists. Unknown parent classes, dynamic attribute lookup, ambiguous/reassigned types, local receivers, factory results, chained calls and named stores are not fully validated. Existing attributes are accepted without checking whether they are callable. Class headers and constructor assignments must be on one line.
 
+Simple unpacked assignments such as `first, _, rest = value.partition("-")` are recognized as bindings; nested unpacking is not analyzed.
+
 Use `renpyLabelTool.ignoredObjects` for receivers with dynamically added methods, or disable `renpyLabelTool.checkObjectMethods`.
 
 Typing `.` after an object such as `Sylvi.` suggests methods and attributes from its class and parent classes. You can also use `Ctrl` + `Space`, and the list narrows as you type. Methods are listed first and show their signature; inherited members show their source class. Private members appear after typing `_`.

@@ -18,6 +18,7 @@ const JUMP_CALL_PATTERN = /(?:^|[:\s])(jump|call)(?=\s)/g;
 const SHOW_HIDE_SCREEN_PATTERN = /(?:^|[:\s])(show|hide)\s+screen(?=\s)/g;
 const USE_SCREEN_PATTERN = /^\s*use(?=\s)/;
 const VARIABLE_DEFINITION_PATTERN = /^\s*(?:(?:define|default)\s+(?:store\.)?|\$\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)/;
+const UNPACKED_ASSIGNMENT_PATTERN = /^\s*(?:\$\s*)?(?:\(\s*(\*?[A-Za-z_]\w*(?:\s*,\s*\*?[A-Za-z_]\w*)+\s*,?)\s*\)|(\*?[A-Za-z_]\w*(?:\s*,\s*\*?[A-Za-z_]\w*)+\s*,?))\s*=(?!=)/;
 const SPEAKER_PATTERN = /^(\s*)([A-Za-z_][A-Za-z0-9_]*)[ \t]+(["'])/;
 const NON_DIALOGUE_BLOCK_PATTERN = /^\s*(?:(?:init(?:\s+[-+]?\d+)?\s+)?python(?:\s+(?:early|hide|in\s+\w+))*|translate\s+\S+\s+(?:python|strings)|screen\s+\w+\b[^:]*|(?:transform|style|layeredimage|image|testcase|test)\s+[^:]+)\s*:/;
 const NON_SPEAKER_STATEMENTS = new Set([
@@ -961,6 +962,21 @@ function parseObjectCode(text) {
       } else if (!localBlocks.length && !namedStore) {
         const type = constructorType(masked.slice(variableMatch[0].length));
         objects.set(name, objects.has(name) && objects.get(name) !== type ? null : type);
+      }
+    }
+    const unpackedAssignment = UNPACKED_ASSIGNMENT_PATTERN.exec(masked);
+    if (unpackedAssignment) {
+      for (const target of (unpackedAssignment[1] || unpackedAssignment[2]).split(',')) {
+        const name = target.trim().replace(/^\*/, '');
+        if (!name) {
+          continue;
+        }
+        targetBindings.add(name);
+        if (classBlock && !localBlocks.length) {
+          classBlock.definition.members.set(name, { kind: 'attribute', line, owner: classBlock.definition.name });
+        } else if (!localBlocks.length && !namedStore) {
+          objects.set(name, null);
+        }
       }
     }
     const instanceAttribute = /^\s*(?:self|cls)\.([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)/.exec(masked);
